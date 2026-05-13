@@ -14,6 +14,10 @@ spec:
     clusterConfiguration:
       apiServer:
         extraArgs:
+          - name: default-not-ready-toleration-seconds
+            value: "45"
+          - name: default-unreachable-toleration-seconds
+            value: "45"
           - name: kubelet-preferred-address-types
             value: ExternalIP,Hostname,InternalDNS,ExternalDNS
       controllerManager:
