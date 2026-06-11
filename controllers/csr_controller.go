@@ -27,6 +27,7 @@ import (
 	"time"
 
 	certificatesv1 "k8s.io/api/certificates/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -145,6 +146,20 @@ func (r *GuestCSRReconciler) Reconcile(ctx context.Context, req reconcile.Reques
 		}
 
 		nameWithPrefix := machineNameWithPrefix(machineName, isHCloudMachine)
+
+		// Merge the workload-cluster Node's status.addresses into the
+		// allow-list. The Machine-level allow-list above is derived from
+		// the HetznerBareMetalHost HardwareDetails NIC snapshot taken at
+		// rescue-OS inspection time, before the operator's preKubeadm step
+		// brings up vSwitch sub-interfaces (or any other NIC added after
+		// inspection). kubelet (and CCM, in external-cloud-provider setups)
+		// advertises every IP it intends to serve on via the Node's
+		// status.addresses; merging those ensures kubelet-serving CSRs whose
+		// SANs cover post-provision IPs (vSwitch sub-interfaces, additional
+		// public IPs, ...) are not denied. The lookup is best-effort: if the
+		// Node is not yet registered, we fall back to the Machine-derived
+		// allow-list and behave as before.
+		machineAddresses = appendNodeAddresses(ctx, r.Client, nameWithPrefix, machineAddresses)
 
 		if err := csr.ValidateKubeletCSR(csrRequest, nameWithPrefix, machineAddresses); err != nil {
 			condition.Type = certificatesv1.CertificateDenied
@@ -269,6 +284,71 @@ func (r *GuestCSRReconciler) getMachineAddresses(
 	}
 	log.Info(fmt.Sprintf("found hcloudmachine for %s", certificateSigningRequest.Spec.Username))
 	return hcloudMachine.Status.Addresses, true, nil
+}
+
+// appendNodeAddresses looks up the workload-cluster Node by name and appends
+// its NodeInternalIP / NodeExternalIP entries to the supplied allow-list,
+// deduplicating by (type, address). The returned slice never drops an existing
+// entry; on lookup failure (Node not yet registered, transient API error)
+// the input is returned unchanged so validation continues to behave as it did
+// before this merge was introduced. Lookup failures are logged at V(1) so an
+// operator chasing a denial can correlate.
+func appendNodeAddresses(
+	ctx context.Context,
+	workloadClient client.Client,
+	nodeName string,
+	addresses []clusterv1beta1.MachineAddress,
+) []clusterv1beta1.MachineAddress {
+	log := ctrl.LoggerFrom(ctx)
+
+	if workloadClient == nil {
+		log.V(1).Info("workload-cluster client not available; skipping Node.status.addresses merge", "node", nodeName)
+		return addresses
+	}
+
+	var node corev1.Node
+	if err := workloadClient.Get(ctx, types.NamespacedName{Name: nodeName}, &node); err != nil {
+		// NotFound is the common case during bootstrap: kubelet submits its
+		// serving CSR before the Node object is registered. Other errors
+		// (transient API issues, RBAC misconfiguration) are non-fatal — the
+		// pre-existing Machine-derived allow-list still applies.
+		if apierrors.IsNotFound(err) {
+			log.V(1).Info("Node not found while merging status.addresses into CSR allow-list", "node", nodeName)
+			return addresses
+		}
+		log.V(1).Info("failed to get Node while merging status.addresses into CSR allow-list", "node", nodeName, "err", err.Error())
+		return addresses
+	}
+
+	seen := make(map[string]struct{}, len(addresses))
+	for _, a := range addresses {
+		seen[machineAddressKey(a)] = struct{}{}
+	}
+
+	for _, na := range node.Status.Addresses {
+		var t clusterv1beta1.MachineAddressType
+		switch na.Type {
+		case corev1.NodeInternalIP:
+			t = clusterv1beta1.MachineInternalIP
+		case corev1.NodeExternalIP:
+			t = clusterv1beta1.MachineExternalIP
+		default:
+			continue
+		}
+		a := clusterv1beta1.MachineAddress{Type: t, Address: na.Address}
+		key := machineAddressKey(a)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		addresses = append(addresses, a)
+	}
+
+	return addresses
+}
+
+func machineAddressKey(a clusterv1beta1.MachineAddress) string {
+	return string(a.Type) + "|" + a.Address
 }
 
 func getx509CSR(certificateSigningRequest *certificatesv1.CertificateSigningRequest) (*x509.CertificateRequest, error) {

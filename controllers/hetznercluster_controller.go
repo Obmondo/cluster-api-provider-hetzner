@@ -924,6 +924,7 @@ func (r *HetznerClusterReconciler) newTargetClusterManager(ctx context.Context, 
 
 	scheme := runtime.NewScheme()
 	_ = certificatesv1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
 	_ = infrav1.AddToScheme(scheme)
 
 	httpClient, err := rest.HTTPClientFor(restConfig)
